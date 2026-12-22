@@ -92,6 +92,43 @@ static bool epona_follow_dismounted_enabled() {
     return value;
 }
 
+/*
+ * Default speaker id for Zelda's dismounted dialogue (set via zelda_talk_speaker_id() below): the
+ * previous hardcoded value (5) falls into Z2SpeechMgr2's generic/"system message" voice bucket
+ * (confirmed by the CloudModding ZGCN TP:BMG wiki, which documents 0x05 as used "on system and
+ * voiceless messages"), which third-party tools that label dialogue by speaker id (e.g. Twilit
+ * Essentials' "Speaker Names") map to an unrelated NPC (reported as "Shad") rather than to Zelda.
+ * 4 instead lands in Z2SpeechMgr2's "female voice" bucket shared by named female NPCs, which is a
+ * closer match. The exact id vanilla uses specifically for Princess Zelda's own cutscene dialogue
+ * could not be pinned down: it's baked into the game's own (copyrighted) BMG message data, is not
+ * present in any accessible decompilation/source repo (zeldaret/tp, TwilitRealm/dusklight), and
+ * even the CloudModding wiki -- the most thorough public reverse-engineering reference for this
+ * file format -- explicitly marks this byte "Uncertain" with "valid values appear to depend on
+ * some external context" (no per-character id table has been published). Given that, this id is
+ * a best-effort default (per the user's explicit request to pick from the female-voice bucket);
+ * it's adjustable from the mods panel below without rebuilding, so it can be tuned in-game to
+ * find whichever value Twilit Essentials actually labels "Zelda". A mod reload (or game restart)
+ * is required for a new value to take effect, since it's baked into the custom dialogue at
+ * registration time.
+ */
+static ConfigVarHandle g_cvarZeldaSpeakerId = 0;
+
+static uint8_t zelda_talk_speaker_id() {
+    int64_t value = 4;
+    if (g_cvarZeldaSpeakerId != 0) {
+        int64_t fetched = 0;
+        if (svc_config->get_int(mod_ctx, g_cvarZeldaSpeakerId, &fetched) == MOD_OK) {
+            value = fetched;
+        }
+    }
+    if (value < 0) {
+        value = 0;
+    } else if (value > 255) {
+        value = 255;
+    }
+    return (uint8_t)value;
+}
+
 static bool epona_follow_active() {
     return epona_follow_dismounted_enabled();
 }
@@ -1520,8 +1557,6 @@ static void trigger_zelda_talk_heal_effect(daPy_py_c* player) {
                              -1.0f, 0);
 }
 
-static constexpr uint8_t kZeldaTalkSpeakerId = 5;
-
 static ActorId s_zeldaNpcProxyId = 0;
 static bool s_hasZeldaNpcProxy = false;
 
@@ -1594,7 +1629,7 @@ static ModResult register_zelda_talk_flow() {
         for (MessageLanguage language : kAllLanguages) {
             mods::flow::MessageBuilder builder{mods::flow::MessageStyle{}
                                                     .box_kind(MESSAGE_BOX_TALK)
-                                                    .speaker(kZeldaTalkSpeakerId)};
+                                                    .speaker(zelda_talk_speaker_id())};
             i_configure(builder);
             variants.push_back(builder.build(language));
         }
@@ -1873,6 +1908,20 @@ static ModResult build_mods_panel(ModContext*, UiElementHandle panel, void*, Mod
     control.binding = UI_BINDING_CONFIG_VAR;
     control.config_var = g_cvarShowInCutscenes;
     svc_ui->pane_add_control(mod_ctx, panel, &control, nullptr);
+
+    UiControlDesc speakerIdControl = UI_CONTROL_DESC_INIT;
+    speakerIdControl.kind = UI_CONTROL_NUMBER;
+    speakerIdControl.label = "Zelda dialogue speaker id";
+    speakerIdControl.help_rml =
+        "Changes the internal voice/nameplate id used for Zelda's dismounted dialogue (e.g. for "
+        "compatibility with Twilit Essentials' Speaker Names). Requires a mod reload or game "
+        "restart to take effect.";
+    speakerIdControl.binding = UI_BINDING_CONFIG_VAR;
+    speakerIdControl.config_var = g_cvarZeldaSpeakerId;
+    speakerIdControl.min = 0;
+    speakerIdControl.max = 255;
+    speakerIdControl.step = 1;
+    svc_ui->pane_add_control(mod_ctx, panel, &speakerIdControl, nullptr);
     return MOD_OK;
 }
 
@@ -2090,6 +2139,17 @@ MOD_EXPORT ModResult mod_initialize(ModError*) {
         mods::log::warn(
             "failed to hook the message flow's starting-node lookup, talking to Zelda while "
             "dismounted will open an empty/incorrect conversation: {}",
+            (int)result);
+    }
+
+    ConfigVarDesc speakerIdCvarDesc = CONFIG_VAR_DESC_INIT;
+    speakerIdCvarDesc.name = "zeldaSpeakerId";
+    speakerIdCvarDesc.type = CONFIG_VAR_INT;
+    speakerIdCvarDesc.default_int = 4;
+    result = svc_config->register_var(mod_ctx, &speakerIdCvarDesc, &g_cvarZeldaSpeakerId);
+    if (result != MOD_OK) {
+        mods::log::warn(
+            "failed to register zeldaSpeakerId option, defaulting to speaker id 4: {}",
             (int)result);
     }
 
