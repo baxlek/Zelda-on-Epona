@@ -48,6 +48,7 @@
 #include "SSystem/SComponent/c_lib.h"
 #include "Z2AudioLib/Z2AudioMgr.h"
 #include "Z2AudioLib/Z2SeMgr.h"
+#include "Z2AudioLib/Z2SpeechMgr2.h"
 
 DEFINE_MOD();
 
@@ -87,6 +88,17 @@ static bool epona_follow_dismounted_enabled() {
     bool value = false;
     if (g_cvarEponaFollowDismounted == 0 ||
         svc_config->get_bool(mod_ctx, g_cvarEponaFollowDismounted, &value) != MOD_OK) {
+        return false;
+    }
+    return value;
+}
+
+static ConfigVarHandle g_cvarLogSpeakerDiagnostics = 0;
+
+static bool speaker_diagnostics_logging_enabled() {
+    bool value = false;
+    if (g_cvarLogSpeakerDiagnostics == 0 ||
+        svc_config->get_bool(mod_ctx, g_cvarLogSpeakerDiagnostics, &value) != MOD_OK) {
         return false;
     }
     return value;
@@ -1788,6 +1800,55 @@ static HookAction on_msg_flow_get_init_node_index_pre(ModContext*, void* args, v
 
 DEFINE_HOOK(&dMsgFlow_c::getInitNodeIndex, MsgFlowGetInitNodeIndex);
 
+// Diagnostic-only hook (see speaker_diagnostics_logging_enabled()/the mods panel toggle): logs the
+// raw BMG "speaker" byte handed to Z2SpeechMgr2::setString() for every line of dialogue (vanilla
+// NPCs included), alongside the actor the active message/conversation is attached to. This exists
+// because no public source documents a verified per-character speaker id table for this game (see
+// zelda_talk_speaker_id()'s doc comment); walking up to a real NPC (including vanilla Zelda during
+// a cutscene) with this enabled and reading the resulting log line is the only reliable way to
+// find the id Twilit Essentials' "Speaker Names" feature actually maps to that NPC's name.
+static HookAction on_z2_speech_mgr2_set_string_pre(ModContext*, void* args, void*, void*) {
+    if (!speaker_diagnostics_logging_enabled()) {
+        return HOOK_CONTINUE;
+    }
+
+    u8 speakerId = mods::arg<u8>(args, 3);
+    u16 mood = mods::arg<u16>(args, 4);
+
+    msg_class* activeMsg = dMsgObject_c::getActor();
+    fopAc_ac_c* talkActor = activeMsg != nullptr ? activeMsg->talk_actor : nullptr;
+    u32 msgIdx = activeMsg != nullptr ? activeMsg->msg_idx : 0;
+    fopAc_ac_c* talkPartner = dMsgObject_c::getpTalkActor();
+
+    static u8 s_lastSpeakerId = 0xFF;
+    static u16 s_lastMood = 0xFFFF;
+    static u32 s_lastMsgIdx = 0xFFFFFFFF;
+    static fopAc_ac_c* s_lastTalkActor = nullptr;
+    static fopAc_ac_c* s_lastTalkPartner = nullptr;
+    if (speakerId == s_lastSpeakerId && mood == s_lastMood && msgIdx == s_lastMsgIdx &&
+        talkActor == s_lastTalkActor && talkPartner == s_lastTalkPartner) {
+        return HOOK_CONTINUE;
+    }
+    s_lastSpeakerId = speakerId;
+    s_lastMood = mood;
+    s_lastMsgIdx = msgIdx;
+    s_lastTalkActor = talkActor;
+    s_lastTalkPartner = talkPartner;
+
+    mods::log::info(
+        "speaker diagnostics: raw speaker id={} mood={} msg_idx={} talk_actor='{}' "
+        "(actorClassId={}) talk_partner='{}' (actorClassId={})",
+        (int)speakerId, (int)mood, msgIdx,
+        talkActor != nullptr ? fopAcM_getProcNameString(talkActor) : "none",
+        talkActor != nullptr ? (int)fopAcM_GetName(talkActor) : -1,
+        talkPartner != nullptr ? fopAcM_getProcNameString(talkPartner) : "none",
+        talkPartner != nullptr ? (int)fopAcM_GetName(talkPartner) : -1);
+
+    return HOOK_CONTINUE;
+}
+
+DEFINE_HOOK(&Z2SpeechMgr2::setString, Z2SpeechMgr2SetString);
+
 static void sync_zelda_npc_proxy_lifecycle(fopAc_ac_c* companion) {
     find_zelda_npc_proxy();
     if (companion == nullptr) {
@@ -1922,6 +1983,19 @@ static ModResult build_mods_panel(ModContext*, UiElementHandle panel, void*, Mod
     speakerIdControl.max = 255;
     speakerIdControl.step = 1;
     svc_ui->pane_add_control(mod_ctx, panel, &speakerIdControl, nullptr);
+
+    UiControlDesc logSpeakerControl = UI_CONTROL_DESC_INIT;
+    logSpeakerControl.kind = UI_CONTROL_TOGGLE;
+    logSpeakerControl.label = "Log dialogue speaker diagnostics";
+    logSpeakerControl.help_rml =
+        "Logs the raw internal speaker id, message id, and talking actor for every line of "
+        "dialogue (including vanilla NPCs) to the mod's log. Walk up to a real NPC (e.g. vanilla "
+        "Zelda during a cutscene) with this on, then check the log for its speaker id to help "
+        "pick the right value for 'Zelda dialogue speaker id' above. No effect on gameplay; "
+        "leave off otherwise to avoid log spam.";
+    logSpeakerControl.binding = UI_BINDING_CONFIG_VAR;
+    logSpeakerControl.config_var = g_cvarLogSpeakerDiagnostics;
+    svc_ui->pane_add_control(mod_ctx, panel, &logSpeakerControl, nullptr);
     return MOD_OK;
 }
 
@@ -2142,6 +2216,14 @@ MOD_EXPORT ModResult mod_initialize(ModError*) {
             (int)result);
     }
 
+    result = mods::hook::add_pre<Z2SpeechMgr2SetString>(on_z2_speech_mgr2_set_string_pre);
+    if (result != MOD_OK) {
+        mods::log::warn(
+            "failed to hook Z2SpeechMgr2::setString, speaker-id diagnostic logging will be "
+            "unavailable: {}",
+            (int)result);
+    }
+
     ConfigVarDesc speakerIdCvarDesc = CONFIG_VAR_DESC_INIT;
     speakerIdCvarDesc.name = "zeldaSpeakerId";
     speakerIdCvarDesc.type = CONFIG_VAR_INT;
@@ -2191,6 +2273,17 @@ MOD_EXPORT ModResult mod_initialize(ModError*) {
     if (result != MOD_OK) {
         mods::log::warn(
             "failed to register eponaFollowDismounted option, defaulting to following off: {}",
+            (int)result);
+    }
+
+    ConfigVarDesc logSpeakerCvarDesc = CONFIG_VAR_DESC_INIT;
+    logSpeakerCvarDesc.name = "logSpeakerDiagnostics";
+    logSpeakerCvarDesc.type = CONFIG_VAR_BOOL;
+    logSpeakerCvarDesc.default_bool = false;
+    result = svc_config->register_var(mod_ctx, &logSpeakerCvarDesc, &g_cvarLogSpeakerDiagnostics);
+    if (result != MOD_OK) {
+        mods::log::warn(
+            "failed to register logSpeakerDiagnostics option, defaulting to diagnostics off: {}",
             (int)result);
     }
 
@@ -2324,6 +2417,7 @@ MOD_EXPORT ModResult mod_shutdown(ModError*) {
     mods::hook::uninstall<NpcZeldaSetCollision>();
     mods::hook::uninstall<NpcZeldaExecute>();
     mods::hook::uninstall<MsgFlowGetInitNodeIndex>();
+    mods::hook::uninstall<Z2SpeechMgr2SetString>();
     return MOD_OK;
 }
 }
