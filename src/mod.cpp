@@ -48,7 +48,6 @@
 #include "SSystem/SComponent/c_lib.h"
 #include "Z2AudioLib/Z2AudioMgr.h"
 #include "Z2AudioLib/Z2SeMgr.h"
-#include "Z2AudioLib/Z2SpeechMgr2.h"
 
 DEFINE_MOD();
 
@@ -91,54 +90,6 @@ static bool epona_follow_dismounted_enabled() {
         return false;
     }
     return value;
-}
-
-static ConfigVarHandle g_cvarLogSpeakerDiagnostics = 0;
-
-static bool speaker_diagnostics_logging_enabled() {
-    bool value = false;
-    if (g_cvarLogSpeakerDiagnostics == 0 ||
-        svc_config->get_bool(mod_ctx, g_cvarLogSpeakerDiagnostics, &value) != MOD_OK) {
-        return false;
-    }
-    return value;
-}
-
-/*
- * Default speaker id for Zelda's dismounted dialogue (set via zelda_talk_speaker_id() below): the
- * previous hardcoded value (5) falls into Z2SpeechMgr2's generic/"system message" voice bucket
- * (confirmed by the CloudModding ZGCN TP:BMG wiki, which documents 0x05 as used "on system and
- * voiceless messages"), which third-party tools that label dialogue by speaker id (e.g. Twilit
- * Essentials' "Speaker Names") map to an unrelated NPC (reported as "Shad") rather than to Zelda.
- * 4 instead lands in Z2SpeechMgr2's "female voice" bucket shared by named female NPCs, which is a
- * closer match. The exact id vanilla uses specifically for Princess Zelda's own cutscene dialogue
- * could not be pinned down: it's baked into the game's own (copyrighted) BMG message data, is not
- * present in any accessible decompilation/source repo (zeldaret/tp, TwilitRealm/dusklight), and
- * even the CloudModding wiki -- the most thorough public reverse-engineering reference for this
- * file format -- explicitly marks this byte "Uncertain" with "valid values appear to depend on
- * some external context" (no per-character id table has been published). Given that, this id is
- * a best-effort default (per the user's explicit request to pick from the female-voice bucket);
- * it's adjustable from the mods panel below without rebuilding, so it can be tuned in-game to
- * find whichever value Twilit Essentials actually labels "Zelda". A mod reload (or game restart)
- * is required for a new value to take effect, since it's baked into the custom dialogue at
- * registration time.
- */
-static ConfigVarHandle g_cvarZeldaSpeakerId = 0;
-
-static uint8_t zelda_talk_speaker_id() {
-    int64_t value = 4;
-    if (g_cvarZeldaSpeakerId != 0) {
-        int64_t fetched = 0;
-        if (svc_config->get_int(mod_ctx, g_cvarZeldaSpeakerId, &fetched) == MOD_OK) {
-            value = fetched;
-        }
-    }
-    if (value < 0) {
-        value = 0;
-    } else if (value > 255) {
-        value = 255;
-    }
-    return (uint8_t)value;
 }
 
 static bool epona_follow_active() {
@@ -1569,6 +1520,13 @@ static void trigger_zelda_talk_heal_effect(daPy_py_c* player) {
                              -1.0f, 0);
 }
 
+// Speaker id for Zelda's dismounted dialogue, matching the id vanilla uses for her cutscene
+// dialogue. The previous value (5) fell into a generic/"system message" voice bucket, which
+// third-party tools that label dialogue by speaker id (e.g. Twilit Essentials' "Speaker Names")
+// mapped to an unrelated NPC instead of Zelda. Confirmed in-game via diagnostic logging of the
+// raw speaker id reported while interacting with vanilla Zelda during a cutscene.
+static constexpr uint8_t kZeldaTalkSpeakerId = 38;
+
 static ActorId s_zeldaNpcProxyId = 0;
 static bool s_hasZeldaNpcProxy = false;
 
@@ -1641,7 +1599,7 @@ static ModResult register_zelda_talk_flow() {
         for (MessageLanguage language : kAllLanguages) {
             mods::flow::MessageBuilder builder{mods::flow::MessageStyle{}
                                                     .box_kind(MESSAGE_BOX_TALK)
-                                                    .speaker(zelda_talk_speaker_id())};
+                                                    .speaker(kZeldaTalkSpeakerId)};
             i_configure(builder);
             variants.push_back(builder.build(language));
         }
@@ -1800,55 +1758,6 @@ static HookAction on_msg_flow_get_init_node_index_pre(ModContext*, void* args, v
 
 DEFINE_HOOK(&dMsgFlow_c::getInitNodeIndex, MsgFlowGetInitNodeIndex);
 
-// Diagnostic-only hook (see speaker_diagnostics_logging_enabled()/the mods panel toggle): logs the
-// raw BMG "speaker" byte handed to Z2SpeechMgr2::setString() for every line of dialogue (vanilla
-// NPCs included), alongside the actor the active message/conversation is attached to. This exists
-// because no public source documents a verified per-character speaker id table for this game (see
-// zelda_talk_speaker_id()'s doc comment); walking up to a real NPC (including vanilla Zelda during
-// a cutscene) with this enabled and reading the resulting log line is the only reliable way to
-// find the id Twilit Essentials' "Speaker Names" feature actually maps to that NPC's name.
-static HookAction on_z2_speech_mgr2_set_string_pre(ModContext*, void* args, void*, void*) {
-    if (!speaker_diagnostics_logging_enabled()) {
-        return HOOK_CONTINUE;
-    }
-
-    u8 speakerId = mods::arg<u8>(args, 3);
-    u16 mood = mods::arg<u16>(args, 4);
-
-    msg_class* activeMsg = dMsgObject_c::getActor();
-    fopAc_ac_c* talkActor = activeMsg != nullptr ? activeMsg->talk_actor : nullptr;
-    u32 msgIdx = activeMsg != nullptr ? activeMsg->msg_idx : 0;
-    fopAc_ac_c* talkPartner = dMsgObject_c::getpTalkActor();
-
-    static u8 s_lastSpeakerId = 0xFF;
-    static u16 s_lastMood = 0xFFFF;
-    static u32 s_lastMsgIdx = 0xFFFFFFFF;
-    static fopAc_ac_c* s_lastTalkActor = nullptr;
-    static fopAc_ac_c* s_lastTalkPartner = nullptr;
-    if (speakerId == s_lastSpeakerId && mood == s_lastMood && msgIdx == s_lastMsgIdx &&
-        talkActor == s_lastTalkActor && talkPartner == s_lastTalkPartner) {
-        return HOOK_CONTINUE;
-    }
-    s_lastSpeakerId = speakerId;
-    s_lastMood = mood;
-    s_lastMsgIdx = msgIdx;
-    s_lastTalkActor = talkActor;
-    s_lastTalkPartner = talkPartner;
-
-    mods::log::info(
-        "speaker diagnostics: raw speaker id={} mood={} msg_idx={} talk_actor='{}' "
-        "(actorClassId={}) talk_partner='{}' (actorClassId={})",
-        (int)speakerId, (int)mood, msgIdx,
-        talkActor != nullptr ? fopAcM_getProcNameString(talkActor) : "none",
-        talkActor != nullptr ? (int)fopAcM_GetName(talkActor) : -1,
-        talkPartner != nullptr ? fopAcM_getProcNameString(talkPartner) : "none",
-        talkPartner != nullptr ? (int)fopAcM_GetName(talkPartner) : -1);
-
-    return HOOK_CONTINUE;
-}
-
-DEFINE_HOOK(&Z2SpeechMgr2::setString, Z2SpeechMgr2SetString);
-
 static void sync_zelda_npc_proxy_lifecycle(fopAc_ac_c* companion) {
     find_zelda_npc_proxy();
     if (companion == nullptr) {
@@ -1969,33 +1878,6 @@ static ModResult build_mods_panel(ModContext*, UiElementHandle panel, void*, Mod
     control.binding = UI_BINDING_CONFIG_VAR;
     control.config_var = g_cvarShowInCutscenes;
     svc_ui->pane_add_control(mod_ctx, panel, &control, nullptr);
-
-    UiControlDesc speakerIdControl = UI_CONTROL_DESC_INIT;
-    speakerIdControl.kind = UI_CONTROL_NUMBER;
-    speakerIdControl.label = "Zelda dialogue speaker id";
-    speakerIdControl.help_rml =
-        "Changes the internal voice/nameplate id used for Zelda's dismounted dialogue (e.g. for "
-        "compatibility with Twilit Essentials' Speaker Names). Requires a mod reload or game "
-        "restart to take effect.";
-    speakerIdControl.binding = UI_BINDING_CONFIG_VAR;
-    speakerIdControl.config_var = g_cvarZeldaSpeakerId;
-    speakerIdControl.min = 0;
-    speakerIdControl.max = 255;
-    speakerIdControl.step = 1;
-    svc_ui->pane_add_control(mod_ctx, panel, &speakerIdControl, nullptr);
-
-    UiControlDesc logSpeakerControl = UI_CONTROL_DESC_INIT;
-    logSpeakerControl.kind = UI_CONTROL_TOGGLE;
-    logSpeakerControl.label = "Log dialogue speaker diagnostics";
-    logSpeakerControl.help_rml =
-        "Logs the raw internal speaker id, message id, and talking actor for every line of "
-        "dialogue (including vanilla NPCs) to the mod's log. Walk up to a real NPC (e.g. vanilla "
-        "Zelda during a cutscene) with this on, then check the log for its speaker id to help "
-        "pick the right value for 'Zelda dialogue speaker id' above. No effect on gameplay; "
-        "leave off otherwise to avoid log spam.";
-    logSpeakerControl.binding = UI_BINDING_CONFIG_VAR;
-    logSpeakerControl.config_var = g_cvarLogSpeakerDiagnostics;
-    svc_ui->pane_add_control(mod_ctx, panel, &logSpeakerControl, nullptr);
     return MOD_OK;
 }
 
@@ -2216,25 +2098,6 @@ MOD_EXPORT ModResult mod_initialize(ModError*) {
             (int)result);
     }
 
-    result = mods::hook::add_pre<Z2SpeechMgr2SetString>(on_z2_speech_mgr2_set_string_pre);
-    if (result != MOD_OK) {
-        mods::log::warn(
-            "failed to hook Z2SpeechMgr2::setString, speaker-id diagnostic logging will be "
-            "unavailable: {}",
-            (int)result);
-    }
-
-    ConfigVarDesc speakerIdCvarDesc = CONFIG_VAR_DESC_INIT;
-    speakerIdCvarDesc.name = "zeldaSpeakerId";
-    speakerIdCvarDesc.type = CONFIG_VAR_INT;
-    speakerIdCvarDesc.default_int = 4;
-    result = svc_config->register_var(mod_ctx, &speakerIdCvarDesc, &g_cvarZeldaSpeakerId);
-    if (result != MOD_OK) {
-        mods::log::warn(
-            "failed to register zeldaSpeakerId option, defaulting to speaker id 4: {}",
-            (int)result);
-    }
-
     result = register_zelda_talk_flow();
     if (result != MOD_OK) {
         mods::log::warn(
@@ -2273,17 +2136,6 @@ MOD_EXPORT ModResult mod_initialize(ModError*) {
     if (result != MOD_OK) {
         mods::log::warn(
             "failed to register eponaFollowDismounted option, defaulting to following off: {}",
-            (int)result);
-    }
-
-    ConfigVarDesc logSpeakerCvarDesc = CONFIG_VAR_DESC_INIT;
-    logSpeakerCvarDesc.name = "logSpeakerDiagnostics";
-    logSpeakerCvarDesc.type = CONFIG_VAR_BOOL;
-    logSpeakerCvarDesc.default_bool = false;
-    result = svc_config->register_var(mod_ctx, &logSpeakerCvarDesc, &g_cvarLogSpeakerDiagnostics);
-    if (result != MOD_OK) {
-        mods::log::warn(
-            "failed to register logSpeakerDiagnostics option, defaulting to diagnostics off: {}",
             (int)result);
     }
 
@@ -2417,7 +2269,6 @@ MOD_EXPORT ModResult mod_shutdown(ModError*) {
     mods::hook::uninstall<NpcZeldaSetCollision>();
     mods::hook::uninstall<NpcZeldaExecute>();
     mods::hook::uninstall<MsgFlowGetInitNodeIndex>();
-    mods::hook::uninstall<Z2SpeechMgr2SetString>();
     return MOD_OK;
 }
 }
