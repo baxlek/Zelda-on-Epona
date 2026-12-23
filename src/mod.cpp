@@ -1520,7 +1520,12 @@ static void trigger_zelda_talk_heal_effect(daPy_py_c* player) {
                              -1.0f, 0);
 }
 
-static constexpr uint8_t kZeldaTalkSpeakerId = 5;
+// Speaker id for Zelda's dismounted dialogue, matching the id vanilla uses for her cutscene
+// dialogue. The previous value (5) fell into a generic/"system message" voice bucket, which
+// third-party tools that label dialogue by speaker id (e.g. Twilit Essentials' "Speaker Names")
+// mapped to an unrelated NPC instead of Zelda. Confirmed in-game via diagnostic logging of the
+// raw speaker id reported while interacting with vanilla Zelda during a cutscene.
+static constexpr uint8_t kZeldaTalkSpeakerId = 38;
 
 static ActorId s_zeldaNpcProxyId = 0;
 static bool s_hasZeldaNpcProxy = false;
