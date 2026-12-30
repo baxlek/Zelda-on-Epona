@@ -1,0 +1,13 @@
+{
+    "id": "zelda_on_epona",
+    "name": "Zelda on Epona",
+    "kind": "code",
+    "type": "luau",
+    "entry": "main.luau",
+    "author": "baxlek",
+    "version": "0.1.0",
+    "hostVersion": "*",
+    "engineVersion": "*",
+    "description": "Zelda rides double on Epona, helps fight with her bow, and will follow you on foot when you dismount. Ported (best-effort, unverified) from the Dusklight native build for Courage-Reborn.",
+    "conflicts": []
+}
